@@ -66,7 +66,10 @@ function Invoke-GoDaddy {
                 default { 'Request failed. For a write, its outcome may be uncertain; inspect readback and the saved snapshot.' }
             }
             # Do not expose HTTP exception text or headers, which can contain credentials.
-            throw "GoDaddy $Method failed (HTTP $code, code $providerCode). $reason"
+            $failure = [InvalidOperationException]::new("GoDaddy $Method failed (HTTP $code, code $providerCode). $reason")
+            $failure.Data['HttpStatus'] = $code
+            $failure.Data['WriteOutcome'] = if ($code -ge 400 -and $code -lt 500) { 'Rejected' } else { 'Uncertain' }
+            throw $failure
         }
     }
 }
@@ -257,7 +260,7 @@ function Get-RecordPlan {
     param($Context, [object[]]$Records, $Dkim)
     $plans = [Collections.Generic.List[object]]::new()
     $plans.Add((Get-DmarcPlan $Context $Records))
-    if ($null -ne $Dkim) {
+    if ($null -ne $Dkim -and (Test-DkimTargetsAvailable $Dkim)) {
         foreach ($index in 1, 2) {
             $target = $Dkim."Selector${index}CNAME"
             if (-not $target) { throw "Microsoft returned an empty selector$index target." }
@@ -280,6 +283,103 @@ function Get-RecordPlan {
     return $plans.ToArray()
 }
 
+function Test-DkimTargetsAvailable {
+    param($Config)
+    if ($null -eq $Config) { return $false }
+    foreach ($index in 1, 2) {
+        $property = $Config.PSObject.Properties["Selector${index}CNAME"]
+        if ($null -eq $property) { throw "Exchange DKIM response lacks Selector${index}CNAME; cannot verify the configuration." }
+        if ($null -ne $property.Value -and $property.Value -isnot [string]) { throw "Exchange returned an invalid selector$index target." }
+        if ($property.Value -and -not [string]::IsNullOrWhiteSpace($property.Value)) {
+            $null = ConvertTo-DomainName $property.Value -AllowServiceLabels
+        }
+    }
+    return -not [string]::IsNullOrWhiteSpace($Config.Selector1CNAME) -and -not [string]::IsNullOrWhiteSpace($Config.Selector2CNAME)
+}
+
+function Wait-DkimTargets {
+    param($Context, [int]$TimeoutMinutes, [int]$PollSeconds, [switch]$AllowMissing)
+    $deadline = [DateTime]::UtcNow.AddMinutes($TimeoutMinutes)
+    do {
+        $config = Get-DkimConfig $Context.Domain
+        if ($null -eq $config -and -not $AllowMissing) { throw 'Exchange DKIM configuration disappeared during selector discovery. Inspect tenant state before rerunning.' }
+        if ($null -ne $config -and (Test-DkimTargetsAvailable $config)) { return $config }
+        Add-Health $Context 'DKIMTargets' Pending 'Exchange Online' 'Both Microsoft selector targets' 'Configuration provisioning'
+        if ([DateTime]::UtcNow -ge $deadline) { return $null }
+        Start-Sleep -Seconds $PollSeconds
+    } while ($true)
+}
+
+function Save-RunProgress {
+    param($Context)
+    if ($null -eq $Context.Result -or -not $Context.Result.RunDirectory) { return }
+    $path = Join-Path $Context.Result.RunDirectory 'result.json'
+    $temp = Join-Path $Context.Result.RunDirectory ("result-" + [guid]::NewGuid().ToString() + '.tmp')
+    try {
+        $json = ConvertTo-Json -InputObject $Context.Result -Depth 20
+        [IO.File]::WriteAllText($temp, $json, [Text.UTF8Encoding]::new($false))
+        [IO.File]::Move($temp, $path, $true)
+    }
+    catch {
+        throw 'Could not persist run progress. Inspect tenant/DNS state and the pre-change snapshot before rerunning.'
+    }
+    finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
+}
+
+function Set-RunStage {
+    param($Context, [string]$Stage)
+    if ($null -eq $Context.Result) { return }
+    $Context.Result.Stage = $Stage
+    Save-RunProgress $Context
+}
+
+function Add-RunChange {
+    param($Context, $Change)
+    $Context.Changes.Add($Change)
+    Save-RunProgress $Context
+}
+
+function Invoke-RecordMutation {
+    param($Context, [string]$Method, [string]$Path, $Body, $Plan, [string]$RecordId)
+    try {
+        $response = Invoke-GoDaddy $Context $Method $Path $Body
+    }
+    catch {
+        $failure = $_.Exception
+        $outcome = if ($failure.Data['WriteOutcome'] -eq 'Rejected') { 'Rejected' } else { 'Uncertain' }
+        $observed = 'NotChecked'
+        if ($outcome -eq 'Uncertain') {
+            try {
+                $current = @(Get-ZoneRecords $Context | Where-Object { $_.name -ieq $Plan.Name })
+                $matches = @($current | Where-Object { Test-RecordValue $_ $Plan })
+                $conflicts = if ($Plan.Type -eq 'CNAME') {
+                    @($current | Where-Object { $_ -ne $matches[0] })
+                }
+                else {
+                    @($current | Where-Object {
+                        $_ -ne $matches[0] -and ($_.type -eq 'CNAME' -or
+                            ($_.type -eq 'TXT' -and (ConvertFrom-ProviderTxt $_.data) -match '^\s*v\s*=\s*DMARC1'))
+                    })
+                }
+                $observed = if ($matches.Count -eq 1 -and $conflicts.Count -eq 0) { 'DesiredValueObserved' } elseif ($current.Count -eq 0) { 'Absent' } else { 'DifferentOrConflicting' }
+            }
+            catch { $observed = 'ReadbackFailed' }
+        }
+        Add-RunChange $Context ([pscustomobject]@{
+            Action = 'DnsWriteOutcome'; Method = $Method; Name = $Plan.Name
+            RecordId = $RecordId; Outcome = $outcome; Observed = $observed
+        })
+        if ($outcome -eq 'Rejected') { throw "GoDaddy rejected $Method for $($Plan.Name): $($failure.Message)" }
+        throw "GoDaddy $Method outcome uncertain for $($Plan.Name); readback: $observed. No write was retried. Inspect the live zone and snapshot, then rerun preview."
+    }
+    $id = if ($RecordId) { $RecordId } else { $response.recordId }
+    $action = switch ($Method) { 'POST' { 'CreateDns' } 'PUT' { 'ReplaceDns' } 'DELETE' { 'DeleteConflictingDns' } }
+    Add-RunChange $Context ([pscustomobject]@{ Action = $action; Method = $Method; Name = $Plan.Name; RecordId = $id; Outcome = 'Accepted'; Observed = 'NotYetVerified' })
+    return $response
+}
+
 function Test-RecordValue {
     param($Record, $Plan)
     if ($Record.type -ne $Plan.Type) { return $false }
@@ -292,6 +392,15 @@ function Get-RecordFingerprint {
     return (@($Records | Sort-Object recordId | ForEach-Object {
         '{0}|{1}|{2}|{3}|{4}' -f $_.recordId, $_.name, $_.type, $_.data, $_.ttl
     }) -join "`n")
+}
+
+function Assert-OwnerUnchanged {
+    param($Context, $Plan, [object[]]$Expected)
+    $current = @(Get-ZoneRecords $Context | Where-Object { $_.name -ieq $Plan.Name })
+    if ((Get-RecordFingerprint $current) -cne (Get-RecordFingerprint $Expected)) {
+        throw "Concurrent DNS change detected at $($Plan.Name); no further writes allowed."
+    }
+    if ($Plan.Type -eq 'TXT') { Assert-ReportAddresses $Context $Plan.Data }
 }
 
 function Assert-ReportAddresses {
@@ -322,13 +431,14 @@ function Ensure-ReportingMailboxes {
             try {
                 $created = New-Mailbox -Shared -Name $name -Alias $name -DisplayName "$prefix reports ($($Context.Domain))" `
                     -PrimarySmtpAddress $address -ErrorAction Stop
-                $Context.Changes.Add([pscustomobject]@{ Action = 'CreateSharedMailbox'; Address = $address; Identity = "$($created.Identity)" })
+                $change = [pscustomobject]@{ Action = 'CreateSharedMailbox'; Address = $address; Identity = "$($created.Identity)" }
             }
             catch {
                 $after = Get-RecipientState $address
                 if ($after.State -ne 'Ready') { throw "Shared mailbox creation failed or is uncertain for $address. Inspect the tenant before rerunning." }
-                $Context.Changes.Add([pscustomobject]@{ Action = 'MailboxObservedAfterUncertainCreate'; Address = $address; Identity = $after.Identity })
+                $change = [pscustomobject]@{ Action = 'MailboxObservedAfterUncertainCreate'; Address = $address; Identity = $after.Identity }
             }
+            Add-RunChange $Context $change
         }
     }
     $deadline = [DateTime]::UtcNow.AddMinutes($TimeoutMinutes)
@@ -349,12 +459,7 @@ function Ensure-ReportingMailboxes {
 function Set-PlannedRecord {
     param($Context, $Plan)
     if ($Plan.Action -eq 'Keep') { return }
-    $current = @(Get-ZoneRecords $Context | Where-Object { $_.name -ieq $Plan.Name })
-    $original = @($Context.OriginalRecords | Where-Object { $_.name -ieq $Plan.Name })
-    if ((Get-RecordFingerprint $current) -cne (Get-RecordFingerprint $original)) {
-        throw "Concurrent DNS change detected at $($Plan.Name); no further writes allowed."
-    }
-    if ($Plan.Type -eq 'TXT') { Assert-ReportAddresses $Context $Plan.Data }
+    $expected = @($Context.OriginalRecords | Where-Object { $_.name -ieq $Plan.Name })
     $body = @{ name = $Plan.Name; type = $Plan.Type; data = $Plan.Data; ttl = 600 }
     $existing = @($Plan.Existing)
     if ($existing.Count -gt 0) {
@@ -362,31 +467,29 @@ function Set-PlannedRecord {
         if ($first.type -in 'NS', 'SOA') { throw 'Cannot replace protected DNS records.' }
         # CNAME conflicts must be removed before creating a TXT record at the same owner.
         if ($first.type -eq $Plan.Type) {
-            $null = Invoke-GoDaddy $Context PUT "$($Context.ZonePath)/dns-records/$([uri]::EscapeDataString($first.recordId))" $body
-            $Context.Changes.Add([pscustomobject]@{ Action = 'ReplaceDns'; Name = $Plan.Name; RecordId = $first.recordId })
+            Assert-OwnerUnchanged $Context $Plan $expected
+            $null = Invoke-RecordMutation $Context PUT "$($Context.ZonePath)/dns-records/$([uri]::EscapeDataString($first.recordId))" $body $Plan $first.recordId
+            $expected = @($expected | Where-Object recordId -NE $first.recordId) + @([pscustomobject]@{
+                recordId = $first.recordId; name = $Plan.Name; type = $Plan.Type; data = $Plan.Data; ttl = 600
+            })
             $existing = @($existing | Select-Object -Skip 1)
         }
         foreach ($record in $existing) {
             if ($record.type -in 'NS', 'SOA') { throw 'Cannot delete protected DNS records.' }
-            $null = Invoke-GoDaddy $Context DELETE "$($Context.ZonePath)/dns-records/$([uri]::EscapeDataString($record.recordId))"
-            $Context.Changes.Add([pscustomobject]@{ Action = 'DeleteConflictingDns'; Name = $Plan.Name; RecordId = $record.recordId })
+            Assert-OwnerUnchanged $Context $Plan $expected
+            $null = Invoke-RecordMutation $Context DELETE "$($Context.ZonePath)/dns-records/$([uri]::EscapeDataString($record.recordId))" $null $Plan $record.recordId
+            $expected = @($expected | Where-Object recordId -NE $record.recordId)
         }
     }
     if ($Plan.Existing.Count -eq 0 -or $Plan.Existing[0].type -ne $Plan.Type) {
-        try {
-            $created = Invoke-GoDaddy $Context POST "$($Context.ZonePath)/dns-records" $body
-            $Context.Changes.Add([pscustomobject]@{ Action = 'CreateDns'; Name = $Plan.Name; RecordId = $created.recordId })
-        }
-        catch {
-            $observed = @(Get-ZoneRecords $Context | Where-Object { $_.name -ieq $Plan.Name -and (Test-RecordValue $_ $Plan) })
-            if ($observed.Count -ne 1) { throw "DNS create outcome uncertain at $($Plan.Name). No POST retry performed; inspect the saved snapshot and zone." }
-            $Context.Changes.Add([pscustomobject]@{ Action = 'DnsObservedAfterUncertainCreate'; Name = $Plan.Name; RecordId = $observed[0].recordId })
-        }
+        Assert-OwnerUnchanged $Context $Plan $expected
+        $null = Invoke-RecordMutation $Context POST "$($Context.ZonePath)/dns-records" $body $Plan $null
     }
     $after = @(Get-ZoneRecords $Context | Where-Object { $_.name -ieq $Plan.Name -and $_.type -eq $Plan.Type })
     if ($Plan.Type -eq 'TXT') { $after = @($after | Where-Object { (ConvertFrom-ProviderTxt $_.data) -match '^\s*v\s*=\s*DMARC1' }) }
     if ($after.Count -ne 1 -or -not (Test-RecordValue $after[0] $Plan)) { throw "Provider readback failed at $($Plan.Name)." }
     Add-Health $Context "Provider:$($Plan.Name)" Pass 'GoDaddy readback' $Plan.Data $after[0].data
+    Add-RunChange $Context ([pscustomobject]@{ Action = 'DnsReadback'; Name = $Plan.Name; RecordId = $after[0].recordId; Outcome = 'Verified' })
 }
 
 function Test-PublicDns {
@@ -481,12 +584,37 @@ function Get-DkimConfig {
     return $null
 }
 
+function Assert-DkimHandoff {
+    param($Context, $Plans)
+    if ($Context.ConnectionId) {
+        $connections = @(Get-ConnectionInformation -ErrorAction Stop | Where-Object { $_.ConnectionId -eq $Context.ConnectionId })
+        if ($connections.Count -ne 1 -or "$($connections[0].TenantID)" -ne $Context.TenantId) {
+            throw 'Exchange tenant connection changed before DKIM activation. Reconnect and rerun preview.'
+        }
+        $domains = @(Get-AcceptedDomain -ErrorAction Stop | ForEach-Object { "$($_.DomainName)".ToLowerInvariant() })
+        if ($Context.Domain -notin $domains) { throw 'Domain is no longer accepted by the connected tenant. DKIM activation blocked.' }
+    }
+    $config = Get-DkimConfig $Context.Domain
+    if ($null -eq $config -or -not (Test-DkimTargetsAvailable $config)) {
+        throw 'DKIM configuration or selector targets are unavailable before activation. Rerun preview after checking Exchange.'
+    }
+    foreach ($index in 1, 2) {
+        $name = Get-RelativeName $Context "selector$index._domainkey"
+        $plan = @($Plans | Where-Object { $_.Type -eq 'CNAME' -and $_.Name -ieq $name })
+        if ($plan.Count -ne 1 -or (ConvertTo-HostValue $plan[0].Data) -ne (ConvertTo-HostValue $config."Selector${index}CNAME")) {
+            throw "Exchange selector$index target changed since DNS planning. DKIM activation blocked; rerun preview."
+        }
+    }
+    return $config
+}
+
 function Enable-VerifiedDkim {
     param($Context, $Plans, [int]$TimeoutMinutes, [int]$PollSeconds)
     $deadline = [DateTime]::UtcNow.AddMinutes($TimeoutMinutes)
     do {
+        $null = Assert-DkimHandoff $Context $Plans
         if (-not (Test-PublicDns $Context $Plans)) { return $false }
-        $config = Get-DkimConfig $Context.Domain
+        $config = Assert-DkimHandoff $Context $Plans
         if ($config.Enabled -eq $true -and "$($config.Status)" -eq 'Valid') {
             Add-Health $Context 'DKIMEnabled' Pass 'Exchange Online' 'Enabled, Valid' "$($config.Enabled), $($config.Status)"
             return $true
@@ -494,14 +622,23 @@ function Enable-VerifiedDkim {
         if ($config.Enabled -ne $true) {
             try {
                 Set-DkimSigningConfig -Identity $Context.Domain -Enabled $true -ErrorAction Stop
-                $Context.Changes.Add([pscustomobject]@{ Action = 'EnableDkim'; Domain = $Context.Domain })
             }
             catch {
-                if ($_.FullyQualifiedErrorId -notmatch 'ValidationException' -or $_.Exception.Message -notmatch 'CNAME.*does not exist') { throw }
+                $failure = $_
+                try { $afterFailure = Assert-DkimHandoff $Context $Plans }
+                catch { throw 'DKIM activation failed and its outcome could not be verified against current tenant selectors. Inspect Exchange before rerunning.' }
+                if ($afterFailure.Enabled -eq $true -and "$($afterFailure.Status)" -eq 'Valid') {
+                    Add-RunChange $Context ([pscustomobject]@{ Action = 'DkimObservedAfterError'; Domain = $Context.Domain; Outcome = 'VerifiedEnabled' })
+                    Add-Health $Context 'DKIMEnabled' Pass 'Exchange Online readback after error' 'Enabled, Valid' "$($afterFailure.Enabled), $($afterFailure.Status)"
+                    return $true
+                }
+                if ($failure.FullyQualifiedErrorId -notmatch 'ValidationException' -or $failure.Exception.Message -notmatch 'CNAME.*does not exist') { throw $failure }
                 Add-Health $Context 'MicrosoftDnsDetection' Pending 'Exchange Online' 'CNAME detected' 'Microsoft has not detected CNAME'
+                $config = $null
             }
+            if ($null -ne $config) { Add-RunChange $Context ([pscustomobject]@{ Action = 'EnableDkim'; Domain = $Context.Domain; Outcome = 'Accepted' }) }
         }
-        $config = Get-DkimConfig $Context.Domain
+        $config = Assert-DkimHandoff $Context $Plans
         if ($config.Enabled -eq $true -and "$($config.Status)" -eq 'Valid') {
             Add-Health $Context 'DKIMEnabled' Pass 'Exchange Online' 'Enabled, Valid' "$($config.Enabled), $($config.Status)"
             return $true
@@ -589,8 +726,8 @@ function Invoke-M365DomainAuthentication {
 
     .OUTPUTS
     System.Management.Automation.PSCustomObject
-    Contains State, Domain, Tenant, DkimInitiallyEnabled, Health, Actions, Changes,
-    Conflicts, Warnings, Error, and RunDirectory. States are Preview, Completed,
+    Contains State, Stage, NextAction, Domain, Tenant, DkimInitiallyEnabled, Health,
+    Actions, Changes, Conflicts, Warnings, Error, and RunDirectory. States are Preview, Completed,
     Conflict, Pending, Failed, and Partial. Preview is not proof of readiness;
     inspect Health and Conflicts. Only Completed confirms all mandatory gates.
     Health records Pass, Fail, Pending, or NotVerifiable with source, expected and
@@ -647,11 +784,16 @@ function Invoke-M365DomainAuthentication {
     -WhatIf forces read-only operation. -Confirm requests the overall apply
     confirmation; it does not suppress the separate replacement confirmation.
     Apply writes dns-before.json before mutation and attempts to save result.json,
-    including partial failures. Writes are not transactional; concurrency checks
-    cannot eliminate every race. No automatic rollback or mailbox deletion occurs.
-    Inspect Changes, saved snapshots, and live state before safe preview/apply
-    reruns. Pending/Conflict can follow earlier successful preparation changes.
+    including atomic progress updates with interim InProgress state after side
+    effects. A report is evidence, not a resume checkpoint; every rerun rediscovers
+    live state. Writes are not transactional; concurrency checks cannot eliminate
+    every race. No automatic rollback or mailbox deletion occurs. An uncertain
+    GoDaddy POST, PUT, or DELETE is read back and stopped, never blindly retried,
+    even if the desired value is observed. Inspect Stage, NextAction, Changes,
+    saved snapshots, and live state, then rerun preview before apply. Pending or
+    Conflict can follow earlier successful preparation changes.
     Health is timestamped history; earlier pending entries remain after recovery.
+    Automated tests use mocks; live tenant and provider behavior is not verified.
 
     No SPF/MX edits, mailbox access grants, licenses, forwarding, retention,
     report processing, or automatic DMARC enforcement escalation are included.
@@ -683,6 +825,7 @@ function Invoke-M365DomainAuthentication {
     $ErrorActionPreference = 'Stop'
     $context = [pscustomobject]@{
         Domain = ''; Zone = ''; ZonePath = ''; Token = ''; Replace = [bool]$ReplaceConflictingRecords
+        ConnectionId = $null; TenantId = ''; Result = $null
         Resolvers = @('1.1.1.1', '8.8.8.8'); Authorities = @(); AcceptedDomains = @(); OriginalRecords = @()
         Addresses = @(); Actions = [Collections.Generic.List[object]]::new()
         Health = [Collections.Generic.List[object]]::new(); Conflicts = [Collections.Generic.List[string]]::new()
@@ -692,7 +835,9 @@ function Invoke-M365DomainAuthentication {
         State = 'Failed'; Domain = $Domain; Tenant = $null; DkimInitiallyEnabled = $null
         Health = $context.Health; Actions = $context.Actions; Changes = $context.Changes
         Conflicts = $context.Conflicts; Warnings = $context.Warnings; Error = $null; RunDirectory = $null
+        Stage = 'Preflight'; NextAction = $null
     }
+    $context.Result = $result
     $connectionId = $null
     $mutating = $false
     try {
@@ -732,6 +877,9 @@ function Invoke-M365DomainAuthentication {
         if (-not $connectionId) { throw 'Could not identify a unique connection created by this invocation; refusing ambiguous tenant access.' }
         $connection = $newConnections[0]
         $result.Tenant = "$($connection.TenantID)"
+        if (-not $result.Tenant) { throw 'Exchange connection did not expose a tenant ID; refusing ambiguous tenant access.' }
+        $context.ConnectionId = $connectionId
+        $context.TenantId = $result.Tenant
         $context.AcceptedDomains = @(Get-AcceptedDomain -ErrorAction Stop | ForEach-Object { "$($_.DomainName)".ToLowerInvariant() })
         if ($context.Domain -notin $context.AcceptedDomains) { throw 'Requested domain is not an accepted domain in the connected tenant.' }
         Add-Health $context 'AcceptedDomain' Pass "Tenant $($result.Tenant)" $context.Domain $context.Domain
@@ -757,12 +905,19 @@ function Invoke-M365DomainAuthentication {
             $context.Actions.Add([pscustomobject]@{ Action = 'CreateDisabledDkimConfig'; Domain = $context.Domain })
             Add-Health $context 'DKIMTargets' Pending 'Exchange Online' 'Actual Microsoft selector targets' 'Requires disabled DKIM configuration creation in apply mode'
         }
+        elseif (-not (Test-DkimTargetsAvailable $dkim)) {
+            Add-Health $context 'DKIMTargets' Pending 'Exchange Online' 'Actual Microsoft selector targets' 'Configuration provisioning'
+        }
         $publicHealthy = Test-PublicDns $context $plans
         if ($result.DkimInitiallyEnabled -and -not $publicHealthy) {
             $context.Warnings.Add('DKIM was already enabled but public DNS health is incomplete. Existing signing is preserved; this run has not verified a repair.')
         }
-        if ($context.Conflicts.Count -gt 0) { $result.State = 'Conflict'; return $result }
-        if (-not $Apply -or $WhatIfPreference) { $result.State = 'Preview'; return $result }
+        if ($context.Conflicts.Count -gt 0) {
+            $result.State = 'Conflict'; $result.NextAction = 'Review conflicts and live state, resolve them, then rerun preview.'; return $result
+        }
+        if (-not $Apply -or $WhatIfPreference) {
+            $result.State = 'Preview'; $result.NextAction = 'Review actions, conflicts, and health before authorizing apply.'; return $result
+        }
         $requiredWrites = @(
             if (@($context.Actions | Where-Object Action -EQ 'CreateSharedMailbox').Count -gt 0) { 'New-Mailbox' }
             if ($null -eq $dkim) { 'New-DkimSigningConfig' }
@@ -779,39 +934,58 @@ function Invoke-M365DomainAuthentication {
         if (@($plans | Where-Object Action -EQ 'Replace').Count -gt 0) {
             $replacementText = ($context.Actions | ConvertTo-Json -Depth 12)
             if (-not $PSCmdlet.ShouldContinue($replacementText, 'Confirm exact DNS replacements (policy tags are preserved)')) {
-                $result.State = 'Conflict'; $context.Conflicts.Add('DNS replacement was not confirmed.'); return $result
+                $result.State = 'Conflict'; $result.NextAction = 'Review the proposed replacement and rerun preview.'
+                $context.Conflicts.Add('DNS replacement was not confirmed.'); return $result
             }
         }
-        $result.RunDirectory = Join-Path $ReportDirectory ([guid]::NewGuid().ToString())
-        $null = New-Item -ItemType Directory -Path $result.RunDirectory -Force
+        $runPath = Join-Path $ReportDirectory ([guid]::NewGuid().ToString())
+        $result.RunDirectory = (New-Item -ItemType Directory -Path $runPath -Force).FullName
         $managedNames = @('_dmarc', 'selector1._domainkey', 'selector2._domainkey') | ForEach-Object { Get-RelativeName $context $_ }
         ConvertTo-Json -InputObject @($records | Where-Object name -In $managedNames) -Depth 12 |
             Set-Content -LiteralPath (Join-Path $result.RunDirectory 'dns-before.json') -Encoding utf8
+        $result.State = 'InProgress'
+        $result.NextAction = 'If interrupted, inspect current tenant and DNS state, then rerun preview.'
+        Set-RunStage $context 'MailboxProvisioning'
         $mutating = $true
-        if (-not (Ensure-ReportingMailboxes $context $TimeoutMinutes $PollSeconds)) { $result.State = 'Pending'; return $result }
+        if (-not (Ensure-ReportingMailboxes $context $TimeoutMinutes $PollSeconds)) {
+            $result.State = 'Pending'; $result.NextAction = 'Wait for mailbox provisioning, then rerun preview and apply.'; return $result
+        }
+        Set-RunStage $context 'SelectorDiscovery'
+        $createdDkim = $false
         if ($null -eq $dkim) {
             $null = New-DkimSigningConfig -DomainName $context.Domain -Enabled $false -ErrorAction Stop
-            $context.Changes.Add([pscustomobject]@{ Action = 'CreateDisabledDkimConfig'; Domain = $context.Domain })
-            $configDeadline = [DateTime]::UtcNow.AddMinutes($TimeoutMinutes)
-            do {
-                $dkim = Get-DkimConfig $context.Domain
-                if ($null -ne $dkim -and $dkim.Selector1CNAME -and $dkim.Selector2CNAME) { break }
-                Add-Health $context 'DKIMTargets' Pending 'Exchange Online' 'Both Microsoft selector targets' 'Configuration provisioning'
-                if ([DateTime]::UtcNow -ge $configDeadline) { $result.State = 'Pending'; return $result }
-                Start-Sleep -Seconds $PollSeconds
-            } while ($true)
+            Add-RunChange $context ([pscustomobject]@{ Action = 'CreateDisabledDkimConfig'; Domain = $context.Domain })
+            $createdDkim = $true
+        }
+        if (-not (Test-DkimTargetsAvailable $dkim)) {
+            $dkim = Wait-DkimTargets $context $TimeoutMinutes $PollSeconds -AllowMissing:$createdDkim
+            if ($null -eq $dkim) {
+                $result.State = 'Pending'; $result.NextAction = 'Wait for Exchange selector provisioning, then rerun preview and apply.'; return $result
+            }
             $context.Actions.Clear()
             $plans = @(Get-RecordPlan $context $records $dkim)
-            if ($context.Conflicts.Count -gt 0) { $result.State = 'Conflict'; return $result }
+            if ($context.Conflicts.Count -gt 0) {
+                $result.State = 'Conflict'; $result.NextAction = 'Review conflicts and live state, resolve them, then rerun preview.'; return $result
+            }
             if (@($plans | Where-Object Action -EQ 'Replace').Count -gt 0 -and
                 -not $PSCmdlet.ShouldContinue(($context.Actions | ConvertTo-Json -Depth 12), 'Confirm DNS replacements with discovered Microsoft selectors')) {
-                $context.Conflicts.Add('Discovered selector replacements were not confirmed.'); $result.State = 'Conflict'; return $result
+                $context.Conflicts.Add('Discovered selector replacements were not confirmed.')
+                $result.State = 'Conflict'; $result.NextAction = 'Review the discovered selector replacements and rerun preview.'; return $result
             }
         }
+        Set-RunStage $context 'DnsReconciliation'
         foreach ($plan in $plans) { Set-PlannedRecord $context $plan }
-        if (-not (Wait-PublicDns $context $plans $TimeoutMinutes $PollSeconds)) { $result.State = 'Pending'; return $result }
-        if (-not (Enable-VerifiedDkim $context $plans $TimeoutMinutes $PollSeconds)) { $result.State = 'Pending'; return $result }
+        Set-RunStage $context 'DnsPropagation'
+        if (-not (Wait-PublicDns $context $plans $TimeoutMinutes $PollSeconds)) {
+            $result.State = 'Pending'; $result.NextAction = 'Inspect public DNS health, wait for propagation, then rerun preview and apply.'; return $result
+        }
+        Set-RunStage $context 'DkimActivation'
+        if (-not (Enable-VerifiedDkim $context $plans $TimeoutMinutes $PollSeconds)) {
+            $result.State = 'Pending'; $result.NextAction = 'Inspect DNS and Exchange health, then rerun preview and apply.'; return $result
+        }
         $result.State = 'Completed'
+        $result.Stage = 'Complete'
+        $result.NextAction = 'Verify real-message authentication and report delivery.'
         return $result
     }
     catch {
@@ -819,6 +993,7 @@ function Invoke-M365DomainAuthentication {
         if ($context.Token) { $message = $message.Replace($context.Token, '[REDACTED]') }
         $result.Error = $message
         $result.State = if ($mutating) { 'Partial' } else { 'Failed' }
+        $result.NextAction = 'Inspect the reported stage, live tenant and DNS state, and any snapshot; resolve the issue and rerun preview.'
         Add-Health $context 'Workflow' Fail 'Tool' 'All mandatory gates passing' $null $message
         return $result
     }
@@ -829,8 +1004,8 @@ function Invoke-M365DomainAuthentication {
             catch { $result.Warnings.Add("Could not disconnect connection $connectionId; disconnect it manually.") }
         }
         if ($result.RunDirectory) {
-            try { $result | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (Join-Path $result.RunDirectory 'result.json') -Encoding utf8 }
-            catch { $result.State = 'Partial'; $result.Error = 'Could not persist result.json. Inspect tenant/DNS state and the pre-change snapshot before rerunning.' }
+            try { Save-RunProgress $context }
+            catch { $result.State = 'Partial'; $result.Error = 'Could not persist result.json. Inspect tenant/DNS state and the pre-change snapshot before rerunning.'; $result.NextAction = 'Inspect live state and the snapshot before rerunning preview.' }
         }
     }
 }
