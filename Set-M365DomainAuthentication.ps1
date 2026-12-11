@@ -76,7 +76,7 @@ None. Parameters are not bound from pipeline input.
 
 .OUTPUTS
 System.String
-JSON with State, Domain, Tenant, DkimInitiallyEnabled, Health, Actions, Changes,
+JSON with State, Stage, NextAction, Domain, Tenant, DkimInitiallyEnabled, Health, Actions, Changes,
 Conflicts, Warnings, Error, and RunDirectory. Health contains timestamped
 Pass/Fail/Pending/NotVerifiable observations. Inspect the latest per check/source.
 Preview is not proof of readiness; only Completed confirms all mandatory gates.
@@ -114,7 +114,7 @@ Previews a mail subdomain whose records live in its parent GoDaddy zone.
 .EXAMPLE
 Import-Module .\M365DomainAuthentication.psm1
 $result = Invoke-M365DomainAuthentication -Domain example.com -AdminUserPrincipalName admin@tenant.onmicrosoft.com
-$result | Select-Object State, Domain, Tenant, Error
+$result | Select-Object State, Stage, NextAction, Domain, Tenant, Error
 $result.Health | Group-Object Name, Source | ForEach-Object { $_.Group | Select-Object -Last 1 } | Format-Table Name, Status, Source, Detail -Wrap
 
 Uses the module instead of the entry script to inspect an in-session result
@@ -143,11 +143,15 @@ Startup, module-load, or parameter-binding failures can occur before JSON exists
 The module function returns objects and does not set these process exit codes.
 
 Apply snapshots managed owners to dns-before.json before mutation and attempts
-to persist result.json, including partial failures. Writes are nontransactional;
-no automatic rollback or mailbox deletion occurs. Concurrent edits can race
-provider writes despite pre-write checks. Inspect state, then rerun preview/apply
-after resolving conflicts or allowing propagation. Never restore a whole zone
-from the managed-record snapshot.
+atomic progress updates to result.json, including interim InProgress and partial
+failures. Reports are evidence, not resume checkpoints: reruns rediscover live
+state. Writes are nontransactional; no automatic rollback or mailbox deletion
+occurs. Concurrent edits can race provider writes despite pre-write checks.
+Uncertain GoDaddy POST, PUT, or DELETE writes are read back and stopped, never
+blindly retried, even when the desired value is observed. Inspect Stage,
+NextAction, Changes, snapshots, and live state; then rerun preview before apply.
+Never restore a whole zone from the managed-record snapshot. Automated tests use
+mocks; live tenant and provider behavior is not verified.
 
 No SPF/MX edits, delegates, licenses, forwarding, retention, report processing,
 or automatic DMARC enforcement escalation. RUF may contain sensitive message

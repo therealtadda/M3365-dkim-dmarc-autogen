@@ -224,12 +224,13 @@ Before moving from monitoring to quarantine/reject, inventory every legitimate s
 
 ## Results, reruns, and recovery
 
-The script emits a structured JSON result. When using the module directly, the same result is a PowerShell object:
+The script emits a structured JSON result. `Stage` identifies the current or last stage; `NextAction` provides recovery guidance. `Changes` includes per-operation DNS outcomes and readback observations. When using the module directly, the same result is a PowerShell object:
 
 ```powershell
 Import-Module .\M365DomainAuthentication.psm1
 $result = Invoke-M365DomainAuthentication -Domain example.com `
     -AdminUserPrincipalName admin@tenant.onmicrosoft.com
+$result | Select-Object State, Stage, NextAction, Error
 $result.Health | Format-Table Name, Status, Source, Detail
 ```
 
@@ -244,20 +245,20 @@ $result.Health | Format-Table Name, Status, Source, Detail
 
 The exit-code table applies once the tool can load and return a result. PowerShell startup, module-load, and parameter-binding errors can terminate before JSON is produced. Check process errors as well as result data. The module function returns a result object; it does not itself set the entry script's exit codes.
 
-After apply authorization and before mutations, the tool saves a snapshot of all records at the three managed owner names as `.m365-auth-runs\<run-id>\dns-before.json`. It saves credential-free `result.json` with actions, changes, errors, and health observations, including on partial failures. Use `-ReportDirectory` to choose another output location. These files are ignored by Git by default; they contain operational mailbox/domain information, so protect them appropriately.
+After apply authorization and before mutations, the tool saves a snapshot of all records at the three managed owner names as `.m365-auth-runs\<run-id>\dns-before.json`. It atomically updates credential-free `result.json` at stage transitions and after recorded side effects, as well as on completion or partial failure. An interrupted run may leave an interim `InProgress` report; that is not a final result or script exit-code state. These files are evidence, not resume checkpoints, and can lag actual changes. Use `-ReportDirectory` to choose another output location. The default directory is ignored by Git; reports contain operational mailbox/domain information, so protect them appropriately.
 
-Writes are record-scoped but **not transactional**. A same-owner read-before-write check detects observed concurrent edits, but GoDaddy offers no atomic compare-and-swap here; another administrator can still race the final request. Do not edit the same records concurrently. Failed create requests are never blindly replayed: the tool reads back the zone to reconcile a lost response and stops if the outcome remains uncertain.
+Writes are record-scoped but **not transactional**. A same-owner read-before-write check detects observed concurrent edits, but GoDaddy offers no atomic compare-and-swap here; another administrator can still race the final request. Do not edit the same records concurrently. Explicit 4xx rejections are reported as rejected; transport or server failures on POST, PUT, or DELETE are uncertain. The tool reads the zone back and stops without retrying, even if the desired value appears, because another actor could have made the change. Inspect the operation and observation in `Changes`.
 
 For recovery, first inspect the current public/provider records and Exchange state. Compare affected records with `dns-before.json`, then restore only intended record values using GoDaddy's UI/API after checking for newer external edits. Do not upload the snapshot as a whole-zone replacement. Do not remove reporting mailboxes just because DNS setup failed; they may now be in use. No automatic rollback or bulk deletion is performed.
 
-Rerun the same preview/apply command after resolving access, conflicts, or propagation. Existing correct records and active mailboxes are reused; an enabled/valid DKIM configuration is not recreated. Only the Exchange connection established by this invocation is disconnected.
+After `Pending`, `Partial`, or an interruption, inspect live state, resolve any issue, rerun the same command **without `-Apply`** to preview, then rerun with `-Apply` after review. Each invocation rediscovers the tenant, mailboxes, selector targets, zone, and delegation; it does not resume from a saved report. Selectors still being provisioned are polled during apply, and a timeout returns `Pending`. Existing correct records and active mailboxes are reused; an enabled/valid DKIM configuration is not recreated. Before activation the tool rechecks the tenant, accepted domain, selector targets and public DNS. Only the Exchange connection established by this invocation is disconnected.
 
 To inspect an apply-run report, replace the example path with the `RunDirectory` reported by your invocation:
 
 ```powershell
 $report = Get-Content -LiteralPath '.\.m365-auth-runs\<run-id>\result.json' -Raw |
     ConvertFrom-Json
-$report | Select-Object State, Domain, Tenant, Error
+$report | Select-Object State, Stage, NextAction, Domain, Tenant, Error
 $report.Changes | Format-List
 $report.Conflicts
 $report.Health |
@@ -285,6 +286,7 @@ Finally send a real message to an independent recipient and inspect `Authenticat
 | Exchange access denied / missing write cmdlet | Have an administrator review Exchange RBAC for recipient reads, mailbox creation, accepted-domain reads, and DKIM configuration. Do not treat permission errors as missing resources. |
 | Recipient collision | Inspect all active and soft-deleted objects owning the address, including proxy aliases. Resolve ownership deliberately; the tool will not convert recipients or delete conflicting objects. |
 | Mailbox provisioning pending | Check the created objects and their SMTP addresses, allow provisioning to settle, and rerun. Do not manually create a second mailbox with the same address. |
+| DKIM selector provisioning pending | Check the disabled configuration in Exchange, allow Microsoft to provide both actual selector targets, and rerun preview before applying. Do not invent targets. |
 | Existing DMARC destinations differ | Review the current policy. Preview with `-ReplaceConflictingRecords`, then apply and confirm only if switching both reporting destinations is intended. |
 | Malformed/multiple DMARC policies | Resolve manually to one intentional valid policy while preserving your desired enforcement level. The replacement override cannot select a policy for you. |
 | DNS health pending despite successful GoDaddy writes | Inspect latest `Health` observations by source. Check exact owner names/targets, stale caches, TXT contents, public-key resolution, and network access to every required DNS source. Do not force DKIM activation. |

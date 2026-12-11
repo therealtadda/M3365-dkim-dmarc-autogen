@@ -192,6 +192,26 @@ Describe 'Recipient existence and provisioning' {
             { Assert-ReportAddresses $ctx 'v=DMARC1; p=none; rua=mailto:dmarc-rua@example.com; ruf=mailto:dmarc-ruf@example.com' } | Should -Throw '*DMARC write blocked*'
             Should -Invoke Get-RecipientState -Times 2
         }
+        It 'polls a new config that is temporarily absent and never masks Exchange errors' {
+            $script:configReads = 0
+            Mock Get-DkimConfig {
+                $script:configReads++
+                if ($script:configReads -eq 1) { return }
+                return [pscustomobject]@{ Selector1CNAME = 's1.example.com'; Selector2CNAME = 's2.example.com' }
+            }
+            Mock Start-Sleep {}
+            (Wait-DkimTargets $ctx 1 1 -AllowMissing).Selector1CNAME | Should -Be 's1.example.com'
+            Should -Invoke Get-DkimConfig -Times 2
+            Mock Get-DkimConfig { throw 'Access denied' }
+            { Wait-DkimTargets $ctx 1 1 -AllowMissing } | Should -Throw '*Access denied*'
+        }
+        It 'returns pending on selector polling timeout and rejects missing properties' {
+            Mock Get-DkimConfig { [pscustomobject]@{ Selector1CNAME = ''; Selector2CNAME = '' } }
+            Mock Start-Sleep {}
+            Wait-DkimTargets $ctx 0 1 | Should -BeNullOrEmpty
+            Should -Invoke Start-Sleep -Times 0
+            { Test-DkimTargetsAvailable ([pscustomobject]@{ Selector1CNAME = '' }) } | Should -Throw '*lacks Selector2CNAME*'
+        }
         It 'requires provisioning readback even after successful creates' {
             Mock Get-RecipientState { [pscustomobject]@{ State = 'Missing'; Address = $Address } }
             Mock New-Mailbox { [pscustomobject]@{ Identity = $PrimarySmtpAddress } }
@@ -238,6 +258,29 @@ Describe 'GoDaddy transport and concurrency' {
             { Invoke-GoDaddy $ctx POST '/zones/example.com/dns-records' @{ data = 'test' } } | Should -Throw '*HTTP 0*'
             try { Invoke-GoDaddy $ctx POST '/zones/example.com/dns-records' @{ data = 'test' } } catch { $_.Exception.Message | Should -Not -Match 'test-token' }
             Should -Invoke Invoke-RestMethod -Times 2
+        }
+        It 'classifies a write HTTP <Status> response as <Outcome>' -TestCases @(
+            @{ Status = 403; Outcome = 'Rejected' },
+            @{ Status = 500; Outcome = 'Uncertain' },
+            @{ Status = 0; Outcome = 'Uncertain' }
+        ) {
+            param($Status, $Outcome)
+            $script:status = $Status
+            Mock Invoke-RestMethod {
+                $exception = [Exception]::new('sensitive transport details')
+                if ($script:status -ne 0) {
+                    $exception | Add-Member NoteProperty Response ([pscustomobject]@{ StatusCode = $script:status })
+                }
+                throw $exception
+            }
+            $caught = $null
+            try { Invoke-GoDaddy $ctx POST '/zones/example.com/dns-records' @{ data = 'test' } }
+            catch { $caught = $_.Exception }
+            $caught | Should -Not -BeNullOrEmpty
+            $caught.Data['WriteOutcome'] | Should -Be $Outcome
+            $caught.Data['HttpStatus'] | Should -Be $Status
+            $caught.Message | Should -Not -Match 'sensitive transport details'
+            Should -Invoke Invoke-RestMethod -Times 1
         }
         It 'bounds safe read retries on a rate limit and honors Retry-After' {
             Mock Start-Sleep {}
@@ -287,6 +330,7 @@ Describe 'GoDaddy transport and concurrency' {
             }
             Set-PlannedRecord $ctx $plan
             $script:providerRecords[1].data | Should -Be 'verification=preserve'
+            @($ctx.Changes | Where-Object { $_.Action -eq 'ReplaceDns' -and $_.Outcome -eq 'Accepted' }).Count | Should -Be 1
             Should -Invoke Invoke-GoDaddy -Times 1 -ParameterFilter { $Method -eq 'PUT' -and $Path -like '*/policy' }
         }
         It 'removes conflicting selector records before creating the requested CNAME' {
@@ -309,8 +353,10 @@ Describe 'GoDaddy transport and concurrency' {
             Set-PlannedRecord $ctx $plan
             $script:methods -join ',' | Should -Be 'DELETE,POST'
             $script:providerRecords[0].type | Should -Be 'CNAME'
+            @($ctx.Changes | Where-Object Action -EQ 'DeleteConflictingDns').Count | Should -Be 1
+            @($ctx.Changes | Where-Object Action -EQ 'CreateDns').Count | Should -Be 1
         }
-        It 'reconciles an ambiguous POST by readback instead of replaying it' {
+        It 'reports an ambiguous POST and its readback without replaying or claiming ownership' {
             $ctx.OriginalRecords = @()
             $script:reads = 0
             $plan = [pscustomobject]@{ Name = 'selector1._domainkey'; Type = 'CNAME'; Data = 'target.example.com'; Existing = @(); Action = 'Create' }
@@ -319,9 +365,79 @@ Describe 'GoDaddy transport and concurrency' {
                 if ($script:reads -gt 1) { New-TestRecord 'selector1._domainkey' CNAME 'target.example.com' }
             }
             Mock Invoke-GoDaddy { throw 'response lost' }
-            Set-PlannedRecord $ctx $plan
+            { Set-PlannedRecord $ctx $plan } | Should -Throw '*outcome uncertain*DesiredValueObserved*'
             Should -Invoke Invoke-GoDaddy -Times 1 -ParameterFilter { $Method -eq 'POST' }
-            $ctx.Changes[0].Action | Should -Be 'DnsObservedAfterUncertainCreate'
+            $ctx.Changes[0].Outcome | Should -Be 'Uncertain'
+            $ctx.Changes[0].Observed | Should -Be 'DesiredValueObserved'
+        }
+        It 'reports explicit provider rejection without reading back or retrying' {
+            $script:reads = 0
+            Mock Get-ZoneRecords { $script:reads++; @() }
+            Mock Invoke-GoDaddy {
+                $errorValue = [InvalidOperationException]::new('HTTP 403')
+                $errorValue.Data['WriteOutcome'] = 'Rejected'
+                throw $errorValue
+            }
+            $plan = [pscustomobject]@{ Name = 'selector1._domainkey'; Type = 'CNAME'; Data = 'target.example.com'; Existing = @(); Action = 'Create' }
+            { Set-PlannedRecord $ctx $plan } | Should -Throw '*rejected*HTTP 403*'
+            Should -Invoke Invoke-GoDaddy -Times 1
+            $script:reads | Should -Be 1
+            $ctx.Changes[0].Outcome | Should -Be 'Rejected'
+        }
+        It 'reports a conflicting owner even when the desired value is also present' {
+            $plan = [pscustomobject]@{ Name = 'selector1._domainkey'; Type = 'CNAME'; Data = 'target.example.com' }
+            Mock Invoke-GoDaddy { throw 'Response lost' }
+            Mock Get-ZoneRecords {
+                New-TestRecord 'selector1._domainkey' CNAME 'target.example.com' desired
+                New-TestRecord 'selector1._domainkey' TXT 'external' conflict
+            }
+            { Invoke-RecordMutation $ctx POST '/zones/example.com/dns-records' $null $plan $null } | Should -Throw '*DifferentOrConflicting*'
+        }
+        It 'classifies uncertain <Method> readback as <Outcome> and never retries' -TestCases @(
+            @{ Method = 'POST'; Outcome = 'Absent' },
+            @{ Method = 'POST'; Outcome = 'DesiredValueObserved' },
+            @{ Method = 'POST'; Outcome = 'DifferentOrConflicting' },
+            @{ Method = 'POST'; Outcome = 'ReadbackFailed' },
+            @{ Method = 'PUT'; Outcome = 'Absent' },
+            @{ Method = 'PUT'; Outcome = 'DesiredValueObserved' },
+            @{ Method = 'PUT'; Outcome = 'DifferentOrConflicting' },
+            @{ Method = 'PUT'; Outcome = 'ReadbackFailed' },
+            @{ Method = 'DELETE'; Outcome = 'Absent' },
+            @{ Method = 'DELETE'; Outcome = 'DesiredValueObserved' },
+            @{ Method = 'DELETE'; Outcome = 'DifferentOrConflicting' },
+            @{ Method = 'DELETE'; Outcome = 'ReadbackFailed' }
+        ) {
+            param($Method, $Outcome)
+            $script:expectedObservation = $Outcome
+            $plan = [pscustomobject]@{ Name = 'selector1._domainkey'; Type = 'CNAME'; Data = 'target.example.com' }
+            Mock Invoke-GoDaddy { throw 'Response lost' }
+            Mock Get-ZoneRecords {
+                switch ($script:expectedObservation) {
+                    'Absent' { return }
+                    'DesiredValueObserved' { New-TestRecord 'selector1._domainkey' CNAME 'target.example.com' }
+                    'DifferentOrConflicting' { New-TestRecord 'selector1._domainkey' TXT 'external' }
+                    'ReadbackFailed' { throw 'read failed' }
+                }
+            }
+            { Invoke-RecordMutation $ctx $Method '/zones/example.com/dns-records' $null $plan 'id' } | Should -Throw "*$Outcome*"
+            Should -Invoke Invoke-GoDaddy -Times 1
+            $ctx.Changes[0].Outcome | Should -Be 'Uncertain'
+            $ctx.Changes[0].Observed | Should -Be $Outcome
+        }
+        It 'detects a concurrent change between replacement delete and create' {
+            $old = New-TestRecord 'selector1._domainkey' TXT old existing
+            $ctx.OriginalRecords = @($old)
+            $script:readCount = 0
+            $plan = [pscustomobject]@{ Name = $old.name; Type = 'CNAME'; Data = 'target.example.com'; Existing = @($old); Action = 'Replace' }
+            Mock Get-ZoneRecords {
+                $script:readCount++
+                if ($script:readCount -eq 1) { return $old }
+                return (New-TestRecord 'selector1._domainkey' TXT external concurrent)
+            }
+            Mock Invoke-GoDaddy {}
+            { Set-PlannedRecord $ctx $plan } | Should -Throw '*Concurrent DNS change*'
+            Should -Invoke Invoke-GoDaddy -Times 1 -ParameterFilter { $Method -eq 'DELETE' }
+            Should -Invoke Invoke-GoDaddy -Times 0 -ParameterFilter { $Method -eq 'POST' }
         }
     }
 }
@@ -359,7 +475,11 @@ Describe 'Mandatory publication health gates' {
                 if ($Type -eq 'CNAME') { return [pscustomobject]@{ Name = $Name; Type = 'CNAME'; NameHost = ($plan.Data.ToUpperInvariant() + '.') } }
                 return [pscustomobject]@{ Name = $Name; Type = 'TXT'; Strings = @($plan.Data.Substring(0, 5), $plan.Data.Substring(5)) }
             }
-            Mock Get-DkimConfig { [pscustomobject]@{ Enabled = $false; Status = 'CnameMissing' } }
+            $script:handoffConfig = [pscustomobject]@{
+                Enabled = $false; Status = 'CnameMissing'
+                Selector1CNAME = $script:plans[0].Data; Selector2CNAME = $script:plans[1].Data
+            }
+            Mock Get-DkimConfig { $script:handoffConfig }
             Mock Set-DkimSigningConfig {}
             Mock Start-Sleep {}
         }
@@ -398,15 +518,47 @@ Describe 'Mandatory publication health gates' {
             Mock Set-DkimSigningConfig { throw 'Permission denied' }
             { Enable-VerifiedDkim $ctx $plans 0 1 } | Should -Throw '*Permission denied*'
         }
+        It 'blocks enablement if selector targets change after DNS health checks' {
+            $script:checks = 0
+            Mock Get-DkimConfig {
+                $script:checks++
+                if ($script:checks -gt 1) { $script:handoffConfig.Selector1CNAME = 'changed.example.com' }
+                return $script:handoffConfig
+            }
+            { Enable-VerifiedDkim $ctx $plans 0 1 } | Should -Throw '*selector1 target changed*'
+            Should -Invoke Set-DkimSigningConfig -Times 0
+        }
+        It 'verifies activation readback after an ambiguous response without retrying' {
+            Mock Set-DkimSigningConfig {
+                $script:handoffConfig.Enabled = $true
+                $script:handoffConfig.Status = 'Valid'
+                throw 'Response lost'
+            }
+            Enable-VerifiedDkim $ctx $plans 0 1 | Should -BeTrue
+            Should -Invoke Set-DkimSigningConfig -Times 1
+            $ctx.Changes[0].Action | Should -Be 'DkimObservedAfterError'
+        }
+        It 'fails safely when activation readback is unavailable' {
+            $script:reads = 0
+            Mock Get-DkimConfig {
+                $script:reads++
+                if ($script:reads -gt 2) { throw 'Exchange unavailable' }
+                return $script:handoffConfig
+            }
+            Mock Set-DkimSigningConfig { throw 'Response lost' }
+            { Enable-VerifiedDkim $ctx $plans 0 1 } | Should -Throw '*outcome could not be verified*'
+            Should -Invoke Set-DkimSigningConfig -Times 1
+        }
         It 'does not disable existing signing when DNS is unhealthy' {
             $script:brokenName = '_dmarc.example.com'
             $script:failureMode = 'Absent'
-            Mock Get-DkimConfig { [pscustomobject]@{ Enabled = $true; Status = 'Valid' } }
+            $script:handoffConfig.Enabled = $true
+            $script:handoffConfig.Status = 'Valid'
             Enable-VerifiedDkim $ctx $plans 0 1 | Should -BeFalse
             Should -Invoke Set-DkimSigningConfig -Times 0
         }
         It 'does not claim completion when Exchange readback is not Valid' {
-            Mock Get-DkimConfig { [pscustomobject]@{ Enabled = $true; Status = 'CnameMissing' } }
+            $script:handoffConfig.Enabled = $true
             Enable-VerifiedDkim $ctx $plans 0 1 | Should -BeFalse
             @($ctx.Health | Where-Object { $_.Name -eq 'DKIMEnabled' -and $_.Status -eq 'Pending' }).Count | Should -Be 1
         }
@@ -628,6 +780,149 @@ Describe 'End-to-end workflow with mocked external services' {
             (Invoke-M365DomainAuthentication @script:invokeParameters -Apply).State | Should -Be 'Completed'
             @($script:records | Where-Object name -EQ 'www').Count | Should -Be 1
             Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { $Method -ne 'GET' -and $Body -match '"name":"(@|www)"' }
+        }
+        It 'previews an existing config with selectors still provisioning without writes' {
+            $script:config = [pscustomobject]@{
+                Domain = 'example.com'; Enabled = $false; Status = 'NoDKIMKeys'
+                Selector1CNAME = ''; Selector2CNAME = $null
+            }
+            $result = Invoke-M365DomainAuthentication @script:invokeParameters
+            $result.State | Should -Be 'Preview'
+            @($result.Health | Where-Object { $_.Name -eq 'DKIMTargets' -and $_.Status -eq 'Pending' }).Count | Should -Be 1
+            Should -Invoke New-DkimSigningConfig -Times 0
+            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { $Method -ne 'GET' }
+        }
+        It 'waits for existing selectors and safely resumes the same run' {
+            $script:config = [pscustomobject]@{
+                Domain = 'example.com'; Enabled = $false; Status = 'NoDKIMKeys'
+                Selector1CNAME = ''; Selector2CNAME = ''
+            }
+            Mock Start-Sleep {
+                $script:config.Selector1CNAME = 'selector1-example-com._domainkey.tenant.r-v1.dkim.mail.microsoft'
+                $script:config.Selector2CNAME = 'selector2-example-com._domainkey.tenant.onmicrosoft.com'
+            }
+            $result = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $result.State | Should -Be 'Completed' -Because $result.Error
+            Should -Invoke Start-Sleep -Times 1
+            Should -Invoke New-DkimSigningConfig -Times 0
+            Should -Invoke Set-DkimSigningConfig -Times 1
+        }
+        It 'returns Pending after selector provisioning timeout and resumes from live state' {
+            $script:config = [pscustomobject]@{
+                Domain = 'example.com'; Enabled = $false; Status = 'NoDKIMKeys'
+                Selector1CNAME = ''; Selector2CNAME = ''
+            }
+            Mock Wait-DkimTargets { return $null }
+            $first = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $first.State | Should -Be 'Pending'
+            $first.Stage | Should -Be 'SelectorDiscovery'
+            $first.NextAction | Should -Match 'rerun'
+            $script:connectionReads = 0
+            $script:config.Selector1CNAME = 'selector1-example-com._domainkey.tenant.r-v1.dkim.mail.microsoft'
+            $script:config.Selector2CNAME = 'selector2-example-com._domainkey.tenant.onmicrosoft.com'
+            $second = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $second.State | Should -Be 'Completed' -Because $second.Error
+            Should -Invoke New-Mailbox -Times 2
+            Should -Invoke New-DkimSigningConfig -Times 0
+        }
+        It 'reruns after an uncertain DNS write without duplicate records or mailboxes' {
+            $script:postCount = 0
+            Mock Invoke-RestMethod {
+                if ($Method -eq 'GET') { return @{ items = @($script:records.ToArray()); totalPages = 1 } }
+                if ($Method -eq 'POST') {
+                    $script:postCount++
+                    $record = $Body | ConvertFrom-Json
+                    $record | Add-Member NoteProperty recordId ([guid]::NewGuid().ToString())
+                    $script:records.Add($record)
+                    if ($script:postCount -eq 2) { throw 'Response lost after write' }
+                    return $record
+                }
+                throw "Unexpected method $Method"
+            }
+            $first = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $first.State | Should -Be 'Partial'
+            $first.Stage | Should -Be 'DnsReconciliation'
+            $first.Error | Should -Match 'outcome uncertain'
+            @($first.Changes | Where-Object { $_.Outcome -eq 'Uncertain' -and $_.Observed -eq 'DesiredValueObserved' }).Count | Should -Be 1
+            $saved = Get-Content (Join-Path $first.RunDirectory 'result.json') -Raw | ConvertFrom-Json
+            $saved.State | Should -Be 'Partial'
+            $saved.Stage | Should -Be 'DnsReconciliation'
+            $script:connectionReads = 0
+            $second = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $second.State | Should -Be 'Completed' -Because $second.Error
+            $script:postCount | Should -Be 3
+            Should -Invoke New-Mailbox -Times 2
+            Should -Invoke New-DkimSigningConfig -Times 1
+            Should -Invoke Set-DkimSigningConfig -Times 1
+        }
+        It 'blocks activation if the accepted domain disappears during the handoff' {
+            $script:domainReads = 0
+            Mock Get-AcceptedDomain {
+                $script:domainReads++
+                if ($script:domainReads -eq 1) { [pscustomobject]@{ DomainName = 'example.com' } }
+            }
+            $result = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $result.State | Should -Be 'Partial'
+            $result.Stage | Should -Be 'DkimActivation'
+            $result.Error | Should -Match 'no longer accepted'
+            Should -Invoke Set-DkimSigningConfig -Times 0
+        }
+        It 'resumes a partially published subdomain using its parent zone' {
+            $script:invokeParameters.Domain = 'mail.example.com'
+            $script:invokeParameters.DnsZone = 'example.com'
+            $script:postCount = 0
+            Mock Get-AcceptedDomain { [pscustomobject]@{ DomainName = 'mail.example.com' } }
+            Mock New-DkimSigningConfig {
+                $script:config = [pscustomobject]@{
+                    Domain = 'mail.example.com'; Enabled = $false; Status = 'CnameMissing'
+                    Selector1CNAME = 'selector1-example-com._domainkey.tenant.r-v1.dkim.mail.microsoft'
+                    Selector2CNAME = 'selector2-example-com._domainkey.tenant.onmicrosoft.com'
+                }
+            }
+            Mock Invoke-RestMethod {
+                if ($Method -eq 'GET') { return @{ items = @($script:records.ToArray()); totalPages = 1 } }
+                if ($Method -eq 'POST') {
+                    $script:postCount++
+                    $record = $Body | ConvertFrom-Json
+                    $record | Add-Member NoteProperty recordId ([guid]::NewGuid().ToString())
+                    $script:records.Add($record)
+                    if ($script:postCount -eq 1) { throw 'Response lost' }
+                    return $record
+                }
+                throw 'Unexpected operation'
+            }
+            $first = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $first.State | Should -Be 'Partial'
+            $script:connectionReads = 0
+            $second = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $second.State | Should -Be 'Completed' -Because $second.Error
+            @($script:records | Where-Object name -EQ '_dmarc.mail').Count | Should -Be 1
+            @($script:records | Where-Object name -EQ 'selector1._domainkey.mail').Count | Should -Be 1
+            @($script:records | Where-Object name -EQ 'selector2._domainkey.mail').Count | Should -Be 1
+            $script:postCount | Should -Be 3
+            Should -Invoke New-Mailbox -Times 2
+        }
+        It 'stops further changes if progress persistence fails after a side effect' {
+            Mock Save-RunProgress {
+                if ($Context.Result.Changes.Count -gt 0) { throw 'Progress persistence failed' }
+            }
+            $result = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $result.State | Should -Be 'Partial'
+            $result.Error | Should -Match 'persist'
+            Should -Invoke New-Mailbox -Times 1
+            Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { $Method -ne 'GET' }
+        }
+        It 'leaves a durable in-progress record after confirmed side effects' {
+            Mock Ensure-ReportingMailboxes {
+                Add-RunChange $Context ([pscustomobject]@{ Action = 'CreateSharedMailbox'; Address = 'dmarc-rua@example.com' })
+                $script:interimReport = Get-Content (Join-Path $Context.Result.RunDirectory 'result.json') -Raw | ConvertFrom-Json
+                return $false
+            }
+            $result = Invoke-M365DomainAuthentication @script:invokeParameters -Apply
+            $result.State | Should -Be 'Pending'
+            $script:interimReport.State | Should -Be 'InProgress'
+            $script:interimReport.Stage | Should -Be 'MailboxProvisioning'
+            $script:interimReport.Changes[0].Address | Should -Be 'dmarc-rua@example.com'
         }
     }
 }

@@ -60,7 +60,8 @@ Describe 'Public command help' {
                 'authoritative', 'public resolvers', 'public keys', 'p=none',
                 'SPF', 'MFA', 'domains\.domain:read', 'domains\.dns:update',
                 'manual resolution', 'no automatic rollback', 'dns-before\.json',
-                'result\.json', 'Pending', 'Partial', 'Conflict', 'NotVerifiable',
+                'result\.json', 'Stage', 'NextAction', 'InProgress', 'resume checkpoint',
+                'uncertain', 'blindly retried', 'mocks', 'Pending', 'Partial', 'Conflict', 'NotVerifiable',
                 '1\.1\.1\.1', '8\.8\.8\.8', '600', 'RUF', 'sensitive', 'dkim=pass', 'dmarc=pass'
             )) {
                 $text | Should -Match $pattern -Because "$($surface.Name) must describe $pattern"
